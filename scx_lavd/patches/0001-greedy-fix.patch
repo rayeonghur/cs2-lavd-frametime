@@ -1,0 +1,100 @@
+scx_lavd: add --greedy-fix
+
+The greedy check compares a task's cumulative service time (svc_time_iwgt)
+with sys_stat.avg_svc_time_iwgt, but that average is built from per-run
+times. Nearly every task is then marked greedy, and greedy tasks skip
+wake-up preemption. With --greedy-fix the average is taken over the tasks'
+cumulative service times, and a new task starts at that average instead of
+cur_svc_time_iwgt (the largest value).
+
+diff --git a/scheds/rust/scx_lavd/src/bpf/main.bpf.c b/scheds/rust/scx_lavd/src/bpf/main.bpf.c
+index 712111296..9eb5be16c 100644
+--- a/scheds/rust/scx_lavd/src/bpf/main.bpf.c
++++ b/scheds/rust/scx_lavd/src/bpf/main.bpf.c
+@@ -594,7 +594,9 @@ static void account_task_runtime(struct task_struct *p,
+ 				      task_time_wall);
+ 
+ 	WRITE_ONCE(cpuc->tot_task_time_wall, cpuc->tot_task_time_wall + task_time_wall);
+-	WRITE_ONCE(cpuc->tot_task_time_iwgt, cpuc->tot_task_time_iwgt + task_time_iwgt);
++	if (!greedy_fix)
++		WRITE_ONCE(cpuc->tot_task_time_iwgt,
++			   cpuc->tot_task_time_iwgt + task_time_iwgt);
+ 	WRITE_ONCE(cpuc->tot_task_time_invr, cpuc->tot_task_time_invr + task_time_invr);
+ 
+ 	if (test_task_flag(taskc, LAVD_FLAG_DOMAIN_PINNED)) {
+@@ -624,6 +626,15 @@ static void update_stat_for_stopping(struct task_struct *p,
+ 	 */
+ 	account_task_runtime(p, taskc, cpuc, now, true);
+ 
++	/*
++	 * --greedy-fix: avg_svc_time_iwgt is compared with a task's
++	 * cumulative service time, so average cumulative times, not the
++	 * per-schedule run times (which marks nearly every task greedy).
++	 */
++	if (greedy_fix)
++		WRITE_ONCE(cpuc->tot_task_time_iwgt,
++			   cpuc->tot_task_time_iwgt + taskc->svc_time_iwgt);
++
+ 	taskc->avg_runtime_wall = calc_avg(taskc->avg_runtime_wall,
+ 					   taskc->acc_runtime_wall);
+ 	taskc->avg_runtime_invr = calc_avg(taskc->avg_runtime_invr,
+@@ -2276,7 +2287,9 @@ void BPF_STRUCT_OPS(lavd_enable, struct task_struct *p)
+ 		return;
+ 	}
+ 
+-	taskc->svc_time_iwgt = READ_ONCE(cur_svc_time_iwgt);
++	/* --greedy-fix: start as an average task, not the most served one. */
++	taskc->svc_time_iwgt = greedy_fix ? sys_stat.avg_svc_time_iwgt :
++					    READ_ONCE(cur_svc_time_iwgt);
+ 
+ 	/*
+ 	 * Overwrite the task's vtime with the current logical clock, so that
+diff --git a/scheds/rust/scx_lavd/src/bpf/util.bpf.c b/scheds/rust/scx_lavd/src/bpf/util.bpf.c
+index 7974a62f7..1ccd5a411 100644
+--- a/scheds/rust/scx_lavd/src/bpf/util.bpf.c
++++ b/scheds/rust/scx_lavd/src/bpf/util.bpf.c
+@@ -40,6 +40,7 @@ volatile bool		no_preemption;
+ volatile bool		no_core_compaction;
+ volatile bool		ovrflw_counted_active; /* overflow CPUs also counted as active */
+ volatile bool		no_freq_scaling;
++volatile bool		greedy_fix;		/* --greedy-fix */
+ 
+ const volatile bool	no_wake_sync;
+ const volatile bool	no_slice_boost;
+diff --git a/scheds/rust/scx_lavd/src/bpf/util.bpf.h b/scheds/rust/scx_lavd/src/bpf/util.bpf.h
+index ab87ea51d..cfe2772a5 100644
+--- a/scheds/rust/scx_lavd/src/bpf/util.bpf.h
++++ b/scheds/rust/scx_lavd/src/bpf/util.bpf.h
+@@ -14,6 +14,7 @@ extern volatile bool		reinit_cpumask_for_performance;
+ extern volatile bool		no_preemption;
+ extern volatile bool		no_core_compaction;
+ extern volatile bool		no_freq_scaling;
++extern volatile bool		greedy_fix;
+ 
+ extern const volatile bool	no_wake_sync;
+ extern const volatile bool	no_slice_boost;
+diff --git a/scheds/rust/scx_lavd/src/main.rs b/scheds/rust/scx_lavd/src/main.rs
+index 524025d71..a083e836e 100644
+--- a/scheds/rust/scx_lavd/src/main.rs
++++ b/scheds/rust/scx_lavd/src/main.rs
+@@ -301,6 +301,12 @@ struct Opts {
+     #[clap(long = "no-freq-scaling", action = clap::ArgAction::SetTrue)]
+     no_freq_scaling: bool,
+ 
++    /// Compare a task's cumulative service time with the average cumulative service time
++    /// (not the average run time per schedule, which marks nearly every task greedy and
++    /// disables wake-up preemption), and start new tasks at that average.
++    #[clap(long = "greedy-fix", action = clap::ArgAction::SetTrue)]
++    greedy_fix: bool,
++
+     /// Enable stats monitoring with the specified interval.
+     #[clap(long)]
+     stats: Option<f64>,
+@@ -779,6 +785,7 @@ impl<'a> Scheduler<'a> {
+         bss_data.no_preemption = opts.no_preemption;
+         bss_data.no_core_compaction = opts.no_core_compaction;
+         bss_data.no_freq_scaling = opts.no_freq_scaling;
++        bss_data.greedy_fix = opts.greedy_fix;
+         bss_data.is_powersave_mode = opts.powersave;
+         let rodata = skel.maps.rodata_data.as_mut().unwrap();
+         rodata.nr_llcs = order.nr_llcs as u64;

@@ -1,0 +1,173 @@
+scx_lavd: add --freq-iowait-restore (frequency experiment)
+
+When a task wakes from a short I/O wait, use the frequency target its CPU
+had sent when it blocked as a floor until the CPU's own target catches up.
+
+diff --git a/scheds/rust/scx_lavd/src/bpf/lavd.bpf.h b/scheds/rust/scx_lavd/src/bpf/lavd.bpf.h
+index e42d50b10..1a2b7477d 100644
+--- a/scheds/rust/scx_lavd/src/bpf/lavd.bpf.h
++++ b/scheds/rust/scx_lavd/src/bpf/lavd.bpf.h
+@@ -258,6 +258,9 @@ struct task_ctx {
+ 	u32	queued_load_snapshot_cpu; /* task_load_metric() value snapshotted at enqueue time for the per-CPU counter */
+ 	u64	queued_svc_snapshot;	/* avg_runtime_invr snapshotted at enqueue time for the per-cpdom counter */
+ 	u64	queued_svc_snapshot_cpu; /* avg_runtime_invr snapshotted at enqueue time for the per-CPU counter */
++	u32	iowait_perf;		/* --freq-iowait-restore: target its CPU had sent when it blocked on I/O; 0 = none */
++	u64	iowait_clk;		/* when it blocked on I/O */
++	u64	iowait_until;		/* restore iowait_perf at most until then; 0 = not woken yet */
+ 	pid_t	pid;			/* pid for this task */
+ 	pid_t	waker_pid;		/* last waker's PID */
+ 
+@@ -678,6 +681,7 @@ extern volatile bool		no_core_compaction;
+ extern volatile bool		ovrflw_counted_active;
+ extern volatile bool		no_freq_scaling;
+ extern volatile bool		freq_wall_util;
++extern volatile bool		freq_iowait_restore;
+ 
+ bool test_cpu_flag(struct cpu_ctx *cpuc, u64 flag);
+ void set_cpu_flag(struct cpu_ctx *cpuc, u64 flag);
+diff --git a/scheds/rust/scx_lavd/src/bpf/main.bpf.c b/scheds/rust/scx_lavd/src/bpf/main.bpf.c
+index 9e0a855dc..a5b22468b 100644
+--- a/scheds/rust/scx_lavd/src/bpf/main.bpf.c
++++ b/scheds/rust/scx_lavd/src/bpf/main.bpf.c
+@@ -807,6 +807,25 @@ static __always_inline void account_queued_load_pcpu(task_ctx *taskc,
+ 	WRITE_ONCE(taskc->queued_on_cpu_id, (s16)primary_cpu);
+ }
+ 
++/*
++ * --freq-iowait-restore: restore only after an I/O wait shorter than
++ * LAVD_IOWAIT_RESTORE_MAX_NS. Keep restoring until the CPU's own target
++ * catches up (no step down when it ends), at most LAVD_IOWAIT_RESTORE_HOLD_NS
++ * after the wake-up.
++ */
++#define LAVD_IOWAIT_RESTORE_MAX_NS	(500ULL * NSEC_PER_MSEC)
++#define LAVD_IOWAIT_RESTORE_HOLD_NS	(4 * LAVD_RAVG_HALFLIFE_NS)
++
++/*
++ * Is @task blocking on I/O (io_schedule())? task_struct::in_iowait is a
++ * bitfield. The parameter is not named p: BPF_CORE_READ_BITFIELD() declares
++ * its own p.
++ */
++static __always_inline bool task_in_iowait(const struct task_struct *task)
++{
++	return BPF_CORE_READ_BITFIELD(task, in_iowait);
++}
++
+ static __always_inline void unaccount_queued_load_pcpu(task_ctx *taskc)
+ {
+ 	struct cpu_ctx *cpuc;
+@@ -1779,6 +1798,36 @@ static __always_inline u32 task_cpuperf_demand(task_ctx *taskc)
+ 	return min(READ_ONCE(taskc->util_est), LAVD_SCALE);
+ }
+ 
++/*
++ * The demand @taskc brings to the CPU it starts running on: its util_est, or,
++ * with --freq-iowait-restore and right after an I/O wait, the target its CPU
++ * had sent when it blocked, so the clock does not stay low after the wait.
++ * The restore ends once the target without it (the CPU's target or the
++ * demand) is within one step of the saved one.
++ */
++static __always_inline u32 cpuperf_demand_at_running(task_ctx *taskc,
++						     struct cpu_ctx *cpuc, u64 now)
++{
++	u32 step = LAVD_SCALE >> LAVD_CPUPERF_UP_SHIFT;
++	u32 demand = task_cpuperf_demand(taskc);
++	u32 base;
++
++	if (!taskc->iowait_perf)
++		return demand;
++	if (!taskc->iowait_until) {	/* first run after the I/O wait */
++		if (time_delta(now, taskc->iowait_clk) >= LAVD_IOWAIT_RESTORE_MAX_NS) {
++			taskc->iowait_perf = 0;
++			return demand;
++		}
++		taskc->iowait_until = now + LAVD_IOWAIT_RESTORE_HOLD_NS;
++	}
++	base = max(READ_ONCE(cpuc->cpuperf_target), round_up(demand, step));
++	if (base + step < taskc->iowait_perf && time_before(now, taskc->iowait_until))
++		return max(demand, taskc->iowait_perf);
++	taskc->iowait_perf = 0;
++	return demand;
++}
++
+ void BPF_STRUCT_OPS(lavd_running, struct task_struct *p)
+ {
+ 	struct cpu_ctx *cpuc;
+@@ -1833,7 +1882,7 @@ void BPF_STRUCT_OPS(lavd_running, struct task_struct *p)
+ 	 * duty cycle is higher, use it instead, since the CPU's utilization
+ 	 * takes time to catch up with @p's demand.
+ 	 */
+-	update_cpuperf_target(cpuc, task_cpuperf_demand(taskc), now);
++	update_cpuperf_target(cpuc, cpuperf_demand_at_running(taskc, cpuc, now), now);
+ 
+ 	/*
+ 	 * If there is a relevant introspection command with @p, process it.
+@@ -1973,6 +2022,20 @@ void BPF_STRUCT_OPS(lavd_quiescent, struct task_struct *p, u64 deq_flags)
+ 
+ 	/* mark the task as sleeping in the duty-cycle ravg */
+ 	now = scx_bpf_now();
++
++	/*
++	 * --freq-iowait-restore: on an I/O wait, remember the target its CPU
++	 * had sent. Other sleeps keep a pending restore.
++	 */
++	if (freq_iowait_restore && task_in_iowait(p)) {
++		u32 cur = READ_ONCE(cpuc->cpuperf_cur);
++
++		if (cur != LAVD_CPUPERF_UNSET) {
++			taskc->iowait_perf = cur;
++			taskc->iowait_clk = now;
++			taskc->iowait_until = 0;
++		}
++	}
+ 	ravg_accumulate_arena(&taskc->avg_util_ravg, 0, now, LAVD_RAVG_HALFLIFE_NS);
+ 	taskc->util_est = (u32)(ravg_read_arena(&taskc->avg_util_ravg, now,
+ 						LAVD_RAVG_HALFLIFE_NS) >> RAVG_FRAC_BITS);
+diff --git a/scheds/rust/scx_lavd/src/bpf/util.bpf.c b/scheds/rust/scx_lavd/src/bpf/util.bpf.c
+index 212858164..4eaadd4c0 100644
+--- a/scheds/rust/scx_lavd/src/bpf/util.bpf.c
++++ b/scheds/rust/scx_lavd/src/bpf/util.bpf.c
+@@ -44,6 +44,7 @@ volatile bool		greedy_fix;		/* --greedy-fix */
+ volatile bool		wake_lat_fix;		/* --wake-lat-fix */
+ volatile bool		preempt_ipi;		/* --preempt-ipi */
+ volatile bool		freq_wall_util;		/* --freq-wall-util */
++volatile bool		freq_iowait_restore;	/* --freq-iowait-restore */
+ 
+ const volatile bool	no_wake_sync;
+ const volatile bool	no_slice_boost;
+diff --git a/scheds/rust/scx_lavd/src/bpf/util.bpf.h b/scheds/rust/scx_lavd/src/bpf/util.bpf.h
+index 0ac4060ec..3ebda32d3 100644
+--- a/scheds/rust/scx_lavd/src/bpf/util.bpf.h
++++ b/scheds/rust/scx_lavd/src/bpf/util.bpf.h
+@@ -18,6 +18,7 @@ extern volatile bool		greedy_fix;
+ extern volatile bool		wake_lat_fix;
+ extern volatile bool		preempt_ipi;
+ extern volatile bool		freq_wall_util;
++extern volatile bool		freq_iowait_restore;
+ 
+ extern const volatile bool	no_wake_sync;
+ extern const volatile bool	no_slice_boost;
+diff --git a/scheds/rust/scx_lavd/src/main.rs b/scheds/rust/scx_lavd/src/main.rs
+index db1d364c7..7eae02598 100644
+--- a/scheds/rust/scx_lavd/src/main.rs
++++ b/scheds/rust/scx_lavd/src/main.rs
+@@ -307,6 +307,12 @@ struct Opts {
+     #[clap(long = "freq-wall-util", action = clap::ArgAction::SetTrue)]
+     freq_wall_util: bool,
+ 
++    /// When a task wakes from an I/O wait (shorter than 500 ms), use the frequency target its
++    /// CPU had sent when it blocked as its floor until the CPU's own target catches up (at most
++    /// 512 ms), so the clock does not stay low after the wait.
++    #[clap(long = "freq-iowait-restore", action = clap::ArgAction::SetTrue)]
++    freq_iowait_restore: bool,
++
+     /// Give a wake-up dispatched directly to an idle CPU the same wake-up boost of latency
+     /// criticality as a wake-up that goes through the queue.
+     #[clap(long = "wake-lat-fix", action = clap::ArgAction::SetTrue)]
+@@ -802,6 +808,7 @@ impl<'a> Scheduler<'a> {
+         bss_data.no_core_compaction = opts.no_core_compaction;
+         bss_data.no_freq_scaling = opts.no_freq_scaling;
+         bss_data.freq_wall_util = opts.freq_wall_util;
++        bss_data.freq_iowait_restore = opts.freq_iowait_restore;
+         bss_data.wake_lat_fix = opts.wake_lat_fix;
+         bss_data.greedy_fix = opts.greedy_fix;
+         bss_data.preempt_ipi = opts.preempt_ipi;

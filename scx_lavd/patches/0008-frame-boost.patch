@@ -1,0 +1,547 @@
+scx_lavd: add --frame-boost-comm (frequency experiment)
+
+Follow the presents of a game through the framemark Vulkan layer's log
+(/dev/shm/framemark-<pid>.bin). When the game's main thread has run longer
+since the last present than in --frame-boost-pct percent of recent frames,
+request a higher clock (--frame-boost-perf) on the CPUs it runs on until
+the next present. Needs 0007 (rate_limit_passed).
+
+diff --git a/scheds/rust/scx_lavd/src/bpf/lavd.bpf.h b/scheds/rust/scx_lavd/src/bpf/lavd.bpf.h
+index dabe72fe7..e5c04c0a9 100644
+--- a/scheds/rust/scx_lavd/src/bpf/lavd.bpf.h
++++ b/scheds/rust/scx_lavd/src/bpf/lavd.bpf.h
+@@ -493,6 +493,9 @@ struct cpu_ctx {
+ 	volatile u32	cpuperf_cur;	/* target last sent to the kernel, or
+ 					   LAVD_CPUPERF_UNSET to force the next commit */
+ 	volatile u64	cpuperf_commit_clk; /* when the target was last sent */
++	volatile u64	fb_frame;	/* --frame-boost-comm: fb_snap of the frame this CPU is
++					   boosted for, or 0 */
++	volatile u64	fb_clk;		/* when that boost started */
+ 	/*
+ 	 * Steal utilization: steal_time as a fraction of duration_wall,
+ 	 * in LAVD_SHIFT fixed-point. cur_* is the current interval value;
+@@ -686,6 +689,12 @@ extern volatile bool		no_freq_scaling;
+ extern volatile bool		freq_wall_util;
+ extern volatile bool		freq_sum_demand;
+ extern volatile bool		freq_iowait_restore;
++extern volatile u32		fb_pid;
++extern volatile u64		fb_snap;
++extern volatile u64		fb_thr;
++extern volatile u64		nr_frame_boost;
++extern volatile u32		fb_perf;
++extern volatile u64		fb_boost_ns;
+ 
+ bool test_cpu_flag(struct cpu_ctx *cpuc, u64 flag);
+ void set_cpu_flag(struct cpu_ctx *cpuc, u64 flag);
+diff --git a/scheds/rust/scx_lavd/src/bpf/main.bpf.c b/scheds/rust/scx_lavd/src/bpf/main.bpf.c
+index a89a14bed..a9f152f87 100644
+--- a/scheds/rust/scx_lavd/src/bpf/main.bpf.c
++++ b/scheds/rust/scx_lavd/src/bpf/main.bpf.c
+@@ -1869,11 +1869,31 @@ static __always_inline u32 cpuperf_demand_at_running(task_ctx *taskc,
+ 	return demand;
+ }
+ 
++/*
++ * --frame-boost-comm: the frame-path main thread ran longer since the last
++ * present than most frames do, so this frame is late. Ask for the full clock
++ * until the next present. Signed compare: userspace reads the snapshot a bit
++ * after the present, so it can be ahead of the runtime seen here.
++ */
++static __always_inline bool frame_boost(struct task_struct *p)
++{
++	u32 pid = READ_ONCE(fb_pid);
++	u64 thr;
++
++	if (!pid || p->pid != pid)
++		return false;
++	thr = READ_ONCE(fb_thr);
++	if (!thr)
++		return false;
++	return (s64)(p->se.sum_exec_runtime - READ_ONCE(fb_snap)) >= (s64)thr;
++}
++
+ void BPF_STRUCT_OPS(lavd_running, struct task_struct *p)
+ {
+ 	struct cpu_ctx *cpuc;
+ 	task_ctx *taskc;
+ 	u64 now = scx_bpf_now();
++	bool boost;
+ 
+ 	/*
+ 	 * lavd_running() may run on a CPU other than @p's: the kernel
+@@ -1924,6 +1944,8 @@ void BPF_STRUCT_OPS(lavd_running, struct task_struct *p)
+ 	 * takes time to catch up with @p's demand.
+ 	 */
+ 	attach_demand(taskc, cpuc->cpu_id);	/* @p may have migrated while runnable */
++	boost = frame_boost(p);
++	sync_frame_boost(cpuc, boost, now);
+ 	update_cpuperf_target(cpuc, cpuperf_demand_at_running(taskc, cpuc, now), now);
+ 
+ 	/*
+@@ -1965,6 +1987,18 @@ void BPF_STRUCT_OPS(lavd_tick, struct task_struct *p)
+ 	 * Do it before any early return below. @cpuc is @p's CPU, whose rq
+ 	 * the kernel holds here.
+ 	 */
++	if (READ_ONCE(fb_pid)) {
++		/*
++		 * --frame-boost-comm: the main thread can cross the boost
++		 * threshold, or a present can end the boosted frame, while it
++		 * keeps running here.
++		 */
++		bool boost = frame_boost(p);
++
++		sync_frame_boost(cpuc, boost, now);
++		if (boost)
++			update_cpuperf_target(cpuc, READ_ONCE(cpuc->cpuperf_floor), now);
++	}
+ 	refresh_cpuperf_target(cpuc, now);
+ 
+ 	account_task_runtime(p, taskc, cpuc, now, true);
+diff --git a/scheds/rust/scx_lavd/src/bpf/power.bpf.c b/scheds/rust/scx_lavd/src/bpf/power.bpf.c
+index 45b089e8f..298b5bf0b 100644
+--- a/scheds/rust/scx_lavd/src/bpf/power.bpf.c
++++ b/scheds/rust/scx_lavd/src/bpf/power.bpf.c
+@@ -1202,6 +1202,16 @@ static __always_inline u32 effective_cpuperf_target(struct cpu_ctx *cpuc)
+ {
+ 	u32 t = max(READ_ONCE(cpuc->cpuperf_target),
+ 		    READ_ONCE(cpuc->cpuperf_floor));
++	u64 fb_frame = READ_ONCE(cpuc->fb_frame);
++
++	/*
++	 * --frame-boost-comm: a CPU boosted for the current frame keeps the
++	 * boost until the next present, whoever runs on it. The clock is
++	 * shared, so dropping it while the game's main thread sleeps for a
++	 * few microseconds would only lose the next raise to the rate limit.
++	 */
++	if (fb_frame && fb_frame == READ_ONCE(fb_snap))
++		t = max(t, min(READ_ONCE(fb_perf) ?: (u32)LAVD_SCALE, (u32)LAVD_SCALE));
+ 
+ 	/*
+ 	 * --freq-sum-demand: the combined demand of the runnable tasks counted
+@@ -1237,6 +1247,56 @@ static __always_inline void commit_cpuperf_target(struct cpu_ctx *cpuc, u64 now)
+ 	WRITE_ONCE(cpuc->cpuperf_commit_clk, now);
+ }
+ 
++/*
++ * --frame-boost-comm bookkeeping for @cpuc's own CPU, from ops.running() and
++ * ops.tick(). @boost: the task running here is the game's main thread and its
++ * frame is late.
++ *
++ * Start: remember the frame (fb_snap) this CPU is boosted for. The raise
++ * itself is sent by update_cpuperf_target(), since the boost is part of the
++ * effective target from now on.
++ *
++ * End: once a present moved fb_snap on, send the lower target right away.
++ * Only rises are sent from ops.running(), and a drop left to the periodic
++ * resend would keep the full clock up to one rate limit into the next frame,
++ * which is most of a frame at 144 FPS.
++ */
++__hidden
++int sync_frame_boost(struct cpu_ctx *cpuc, bool boost, u64 now)
++{
++	u64 frame = READ_ONCE(cpuc->fb_frame);
++	u64 snap = READ_ONCE(fb_snap);
++	u64 start;
++
++	if (boost) {
++		if (frame != snap) {
++			if (frame)	/* boosted for an earlier frame */
++				__sync_fetch_and_add(&fb_boost_ns,
++					time_delta(now, READ_ONCE(cpuc->fb_clk)));
++			WRITE_ONCE(cpuc->fb_frame, snap);
++			WRITE_ONCE(cpuc->fb_clk, now);
++			__sync_fetch_and_add(&nr_frame_boost, 1);
++		}
++		return 0;
++	}
++
++	if (!frame || frame == snap)
++		return 0;
++
++	start = READ_ONCE(cpuc->fb_clk);
++	WRITE_ONCE(cpuc->fb_frame, 0);
++	__sync_fetch_and_add(&fb_boost_ns, time_delta(now, start));
++	/*
++	 * Inside the rate limit schedutil would drop the lower target while
++	 * cpuperf_cur records it as sent, so nothing would resend it. Leave
++	 * it to the next tick or, on an idle CPU, the next sys_stat timer.
++	 */
++	if (rate_limit_passed(cpuc, now) &&
++	    effective_cpuperf_target(cpuc) < READ_ONCE(cpuc->cpuperf_cur))
++		commit_cpuperf_target(cpuc, now);
++	return 0;
++}
++
+ /*
+  * Raise the floor to @demand, the demand of the task about to run, and send
+  * the target if it rose above the last one sent. ops.running() is the first
+@@ -1311,15 +1371,18 @@ int decay_idle_cpuperf_target(struct cpu_ctx *cpuc, u64 now)
+ 		return 0;
+ 	}
+ 
++	/* An idle CPU boosted for a frame that has ended. */
++	sync_frame_boost(cpuc, false, now);
++
+ 	if (cur == LAVD_CPUPERF_UNSET || effective_cpuperf_target(cpuc) < cur) {
+ 		/*
+-		 * --freq-drop-ratelimit: a drop sent within the rate limit of
+-		 * the last send is lost, and this idle CPU's higher request
+-		 * would stay in place until it wakes. Wait for a later timer
+-		 * run instead.
++		 * --freq-drop-ratelimit (always with --frame-boost-comm): a
++		 * drop sent within the rate limit of the last send is lost, and
++		 * this idle CPU's higher request would stay in place until it
++		 * wakes. Wait for a later timer run instead.
+ 		 */
+ 		if (cur != LAVD_CPUPERF_UNSET &&
+-		    freq_drop_ratelimit &&
++		    (freq_drop_ratelimit || READ_ONCE(fb_pid)) &&
+ 		    !rate_limit_passed(cpuc, now))
+ 			return 0;
+ 		commit_cpuperf_target(cpuc, now);
+diff --git a/scheds/rust/scx_lavd/src/bpf/power.bpf.h b/scheds/rust/scx_lavd/src/bpf/power.bpf.h
+index 485517711..ea5972449 100644
+--- a/scheds/rust/scx_lavd/src/bpf/power.bpf.h
++++ b/scheds/rust/scx_lavd/src/bpf/power.bpf.h
+@@ -29,6 +29,7 @@ int warn_cpufreq_rate_limit_err(void);
+ int update_cpuperf_target(struct cpu_ctx *cpuc, u32 demand, u64 now);
+ int refresh_cpuperf_target(struct cpu_ctx *cpuc, u64 now);
+ int decay_idle_cpuperf_target(struct cpu_ctx *cpuc, u64 now);
++int sync_frame_boost(struct cpu_ctx *cpuc, bool boost, u64 now);
+ 
+ const volatile u16 *get_cpu_order(void);
+ void update_effective_capacity(struct cpu_ctx *cpuc);
+diff --git a/scheds/rust/scx_lavd/src/bpf/util.bpf.c b/scheds/rust/scx_lavd/src/bpf/util.bpf.c
+index d6e4e0b89..08b60160a 100644
+--- a/scheds/rust/scx_lavd/src/bpf/util.bpf.c
++++ b/scheds/rust/scx_lavd/src/bpf/util.bpf.c
+@@ -47,6 +47,13 @@ volatile bool		freq_wall_util;		/* --freq-wall-util */
+ volatile bool		freq_iowait_restore;	/* --freq-iowait-restore */
+ volatile bool		freq_sum_demand;	/* --freq-sum-demand */
+ volatile bool		freq_drop_ratelimit;	/* --freq-drop-ratelimit */
++/* --frame-boost-comm, written by userspace (frame_boost.rs) */
++volatile u32		fb_pid;		/* main thread to boost, 0 = off */
++volatile u64		fb_snap;	/* its sum_exec_runtime at the last present */
++volatile u64		fb_thr;		/* boost once it ran this long since then */
++volatile u64		nr_frame_boost;	/* CPUs boosted for a frame (stats) */
++volatile u32		fb_perf;	/* boost target (--frame-boost-perf), 0 = LAVD_SCALE */
++volatile u64		fb_boost_ns;	/* CPU time spent boosted (stats) */
+ 
+ const volatile bool	no_wake_sync;
+ const volatile bool	no_slice_boost;
+diff --git a/scheds/rust/scx_lavd/src/bpf/util.bpf.h b/scheds/rust/scx_lavd/src/bpf/util.bpf.h
+index 05df1a391..fc7539737 100644
+--- a/scheds/rust/scx_lavd/src/bpf/util.bpf.h
++++ b/scheds/rust/scx_lavd/src/bpf/util.bpf.h
+@@ -21,6 +21,12 @@ extern volatile bool		freq_wall_util;
+ extern volatile bool		freq_iowait_restore;
+ extern volatile bool		freq_sum_demand;
+ extern volatile bool		freq_drop_ratelimit;
++extern volatile u32		fb_pid;
++extern volatile u64		fb_snap;
++extern volatile u64		fb_thr;
++extern volatile u64		nr_frame_boost;
++extern volatile u32		fb_perf;
++extern volatile u64		fb_boost_ns;
+ 
+ extern const volatile bool	no_wake_sync;
+ extern const volatile bool	no_slice_boost;
+diff --git a/scheds/rust/scx_lavd/src/frame_boost.rs b/scheds/rust/scx_lavd/src/frame_boost.rs
+new file mode 100644
+index 000000000..43ed16407
+--- /dev/null
++++ b/scheds/rust/scx_lavd/src/frame_boost.rs
+@@ -0,0 +1,200 @@
++// --frame-boost-comm: follow the presents of a game through its framemark log
++// (/dev/shm/framemark-<pid>.bin, written by the framemark Vulkan layer) and
++// tell the BPF side when the main thread's work for this frame is longer than
++// usual, so it can ask for the full clock until the next present.
++//
++// At every present, the main thread's total runtime is snapshotted (fb_snap).
++// The boost threshold (fb_thr) is a percentile of the main thread's runtime
++// per frame over the last frames.
++
++use std::fs::File;
++use std::os::unix::fs::FileExt;
++use std::ptr;
++use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::thread::{self, JoinHandle};
++use std::time::{Duration, Instant};
++
++use tracing::info;
++
++const HDR: u64 = 64;
++const REC: u64 = 24;
++const POLL: Duration = Duration::from_micros(500);
++const HIST: usize = 512;
++
++/// Raw pointers into the BPF .bss (mmapped, valid while the skeleton lives).
++#[derive(Clone, Copy)]
++pub struct Bss {
++    pub pid: usize,
++    pub snap: usize,
++    pub thr: usize,
++    pub nr_boost: usize,
++    pub boost_ns: usize,
++}
++
++unsafe fn wr<T>(p: usize, v: T) {
++    unsafe { ptr::write_volatile(p as *mut T, v) }
++}
++
++unsafe fn rd<T: Copy>(p: usize) -> T {
++    unsafe { ptr::read_volatile(p as *const T) }
++}
++
++fn find_pid(comm: &str) -> Option<i32> {
++    for e in std::fs::read_dir("/proc").ok()?.flatten() {
++        let Ok(pid) = e.file_name().to_string_lossy().parse::<i32>() else {
++            continue;
++        };
++        let Ok(c) = std::fs::read_to_string(format!("/proc/{pid}/comm")) else {
++            continue;
++        };
++        if c.trim_end() == comm
++            && std::path::Path::new(&format!("/dev/shm/framemark-{pid}.bin")).exists()
++        {
++            return Some(pid);
++        }
++    }
++    None
++}
++
++fn runtime_ns(pid: i32) -> Option<u64> {
++    let s = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/schedstat")).ok()?;
++    s.split_whitespace().next()?.parse().ok()
++}
++
++struct Log {
++    f: File,
++    cap: u64,
++    last: u64,
++}
++
++impl Log {
++    fn open(pid: i32) -> Option<Self> {
++        let f = File::open(format!("/dev/shm/framemark-{pid}.bin")).ok()?;
++        let mut h = [0u8; 16];
++        f.read_exact_at(&mut h, 0).ok()?;
++        if &h[..8] != b"FRMARK01" || u32::from_le_bytes(h[8..12].try_into().ok()?) as u64 != REC {
++            return None;
++        }
++        let cap = u32::from_le_bytes(h[12..16].try_into().ok()?) as u64;
++        // Latest frame so far: the largest frame number in the ring.
++        let mut buf = vec![0u8; (cap * REC) as usize];
++        f.read_exact_at(&mut buf, HDR).ok()?;
++        let last = buf
++            .chunks_exact(REC as usize)
++            .map(|r| u64::from_le_bytes(r[..8].try_into().unwrap()))
++            .max()
++            .unwrap_or(0);
++        Some(Self { f, cap, last })
++    }
++
++    /// Number of new presents since the last call.
++    fn poll(&mut self) -> u64 {
++        let mut n = 0;
++        let mut b = [0u8; 8];
++        loop {
++            let slot = self.last % self.cap; // slot of frame last + 1
++            if self.f.read_exact_at(&mut b, HDR + slot * REC).is_err() {
++                break;
++            }
++            if u64::from_le_bytes(b) != self.last + 1 {
++                break;
++            }
++            self.last += 1;
++            n += 1;
++        }
++        n
++    }
++}
++
++pub fn start(comm: String, pct: u32, bss: Bss, stop: Arc<AtomicBool>) -> JoinHandle<()> {
++    thread::Builder::new()
++        .name("frame_boost".into())
++        .spawn(move || run(&comm, pct, bss, &stop))
++        .expect("spawn frame_boost")
++}
++
++fn run(comm: &str, pct: u32, bss: Bss, stop: &AtomicBool) {
++    let mut cur: Option<(i32, Log)> = None;
++    let mut hist: Vec<u64> = Vec::with_capacity(HIST);
++    let mut prev = 0u64;
++    let mut nframes = 0u64;
++    let mut k = 0usize;
++    let mut last_report = Instant::now();
++    let mut last_scan = Instant::now() - Duration::from_secs(10);
++    let mut boosts0 = 0u64;
++    let mut boost_ns0 = 0u64;
++
++    while !stop.load(Ordering::Relaxed) {
++        if cur.is_none() {
++            if last_scan.elapsed() >= Duration::from_secs(1) {
++                last_scan = Instant::now();
++                if let Some(pid) = find_pid(comm) {
++                    if let Some(log) = Log::open(pid) {
++                        info!("frame boost: following {comm} pid {pid}, boost above p{pct} of main runtime per frame");
++                        prev = runtime_ns(pid).unwrap_or(0);
++                        hist.clear();
++                        unsafe {
++                            wr::<u64>(bss.thr, 0);
++                            wr::<u64>(bss.snap, prev);
++                            wr::<u32>(bss.pid, pid as u32);
++                        }
++                        cur = Some((pid, log));
++                    }
++                }
++            }
++            thread::sleep(Duration::from_millis(100));
++            continue;
++        }
++        let (pid, log) = cur.as_mut().unwrap();
++        let pid = *pid;
++        if log.poll() > 0 {
++            match runtime_ns(pid) {
++                Some(rt) => {
++                    unsafe { wr::<u64>(bss.snap, rt) };
++                    let busy = rt.saturating_sub(prev);
++                    prev = rt;
++                    nframes += 1;
++                    k += 1;
++                    if hist.len() == HIST {
++                        hist[k % HIST] = busy;
++                    } else {
++                        hist.push(busy);
++                    }
++                    if hist.len() >= 64 && k % 16 == 0 {
++                        let mut v = hist.clone();
++                        v.sort_unstable();
++                        let thr = v[(v.len() - 1) * pct as usize / 100];
++                        unsafe { wr::<u64>(bss.thr, thr) };
++                    }
++                }
++                None => {
++                    info!("frame boost: {comm} pid {pid} exited");
++                    unsafe { wr::<u32>(bss.pid, 0) };
++                    cur = None;
++                    continue;
++                }
++            }
++        }
++        if last_report.elapsed() >= Duration::from_secs(10) {
++            let boosts = unsafe { rd::<u64>(bss.nr_boost) };
++            let boost_ns = unsafe { rd::<u64>(bss.boost_ns) };
++            let thr = unsafe { rd::<u64>(bss.thr) };
++            let secs = last_report.elapsed().as_secs_f64();
++            // boosted CPU time / wall time: average number of CPUs holding a boost
++            info!(
++                "frame boost: {} frames/10s, threshold {:.2} ms, {} CPU boosts/10s, {:.2} CPUs boosted on average",
++                nframes,
++                thr as f64 / 1e6,
++                boosts - boosts0,
++                (boost_ns - boost_ns0) as f64 / 1e9 / secs
++            );
++            boosts0 = boosts;
++            boost_ns0 = boost_ns;
++            nframes = 0;
++            last_report = Instant::now();
++        }
++        thread::sleep(POLL);
++    }
++    unsafe { wr::<u32>(bss.pid, 0) };
++}
+diff --git a/scheds/rust/scx_lavd/src/main.rs b/scheds/rust/scx_lavd/src/main.rs
+index 4e3f73326..70e9990ee 100644
+--- a/scheds/rust/scx_lavd/src/main.rs
++++ b/scheds/rust/scx_lavd/src/main.rs
+@@ -62,6 +62,7 @@ use scx_utils::scx_ops_open;
+ use scx_utils::try_set_rlimit_infinity;
+ use scx_utils::uei_exited;
+ use scx_utils::uei_report;
++mod frame_boost;
+ use stats::SchedSample;
+ use stats::SchedSamples;
+ use stats::StatsReq;
+@@ -340,6 +341,24 @@ struct Opts {
+     #[clap(long = "preempt-ipi", action = clap::ArgAction::SetTrue)]
+     preempt_ipi: bool,
+ 
++    /// Frame-deadline boost for a game named COMM that runs with the framemark Vulkan layer
++    /// (FRAMEMARK=1, /dev/shm/framemark-<pid>.bin). When its main thread has run longer since
++    /// the last present than in --frame-boost-pct percent of recent frames, the frame is late:
++    /// request the full clock while the main thread runs, until the next present.
++    #[clap(long = "frame-boost-comm")]
++    frame_boost_comm: Option<String>,
++
++    /// Percentile of the main thread's runtime per frame above which --frame-boost-comm boosts.
++    #[clap(long = "frame-boost-pct", default_value = "70", value_parser = clap::value_parser!(u32).range(1..100))]
++    frame_boost_pct: u32,
++
++    /// Frequency target of a --frame-boost-comm boost, out of 1024. schedutil adds 25%
++    /// headroom, so the request is about 1.25 * perf / 1024 * max clock: 1024 and anything
++    /// from 820 up ask for the full clock, 750 for about 4.3 GHz on a 4.7 GHz CPU. A boost
++    /// holds on every CPU the main thread ran on in that frame until the next present.
++    #[clap(long = "frame-boost-perf", default_value = "1024", value_parser = clap::value_parser!(u32).range(1..=1024))]
++    frame_boost_perf: u32,
++
+     /// Enable stats monitoring with the specified interval.
+     #[clap(long)]
+     stats: Option<f64>,
+@@ -576,6 +595,8 @@ struct Scheduler<'a> {
+     monitor_tid: Option<ThreadId>,
+     stats_server: StatsServer<StatsReq, StatsRes>,
+     mseq_id: u64,
++    fb_stop: Arc<AtomicBool>,
++    fb_thread: Option<std::thread::JoinHandle<()>>,
+ }
+ 
+ impl<'a> Scheduler<'a> {
+@@ -660,6 +681,8 @@ impl<'a> Scheduler<'a> {
+             monitor_tid: None,
+             stats_server,
+             mseq_id: 0,
++            fb_stop: Arc::new(AtomicBool::new(false)),
++            fb_thread: None,
+         })
+     }
+ 
+@@ -1173,6 +1196,24 @@ impl<'a> Scheduler<'a> {
+             let _ = self.set_power_profile(LAVD_PM_BALANCED);
+         }
+ 
++        if let Some(comm) = &opts.frame_boost_comm {
++            let bss = self.skel.maps.bss_data.as_mut().unwrap();
++            bss.fb_perf = opts.frame_boost_perf;
++            let p = frame_boost::Bss {
++                pid: &mut bss.fb_pid as *mut u32 as usize,
++                snap: &mut bss.fb_snap as *mut u64 as usize,
++                thr: &mut bss.fb_thr as *mut u64 as usize,
++                nr_boost: &mut bss.nr_frame_boost as *mut u64 as usize,
++                boost_ns: &mut bss.fb_boost_ns as *mut u64 as usize,
++            };
++            self.fb_thread = Some(frame_boost::start(
++                comm.clone(),
++                opts.frame_boost_pct,
++                p,
++                self.fb_stop.clone(),
++            ));
++        }
++
+         while !shutdown.load(Ordering::Relaxed) && !self.exited() {
+             if autopower {
+                 (autopower, profile) = self.update_power_profile(profile);
+@@ -1204,6 +1245,12 @@ impl Drop for Scheduler<'_> {
+     fn drop(&mut self) {
+         info!("Unregister {SCHEDULER_NAME} scheduler");
+ 
++        /* The frame boost thread writes into the BPF .bss: stop it first. */
++        self.fb_stop.store(true, Ordering::Relaxed);
++        if let Some(t) = self.fb_thread.take() {
++            let _ = t.join();
++        }
++
+         if let Some(struct_ops) = self.struct_ops.take() {
+             drop(struct_ops);
+         }

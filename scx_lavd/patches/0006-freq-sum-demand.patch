@@ -1,0 +1,206 @@
+scx_lavd: add --freq-sum-demand (frequency experiment)
+
+Use the combined demand (util_est) of the runnable tasks counted on a CPU
+as its frequency floor, instead of only the running task's demand.
+
+diff --git a/scheds/rust/scx_lavd/src/bpf/lavd.bpf.h b/scheds/rust/scx_lavd/src/bpf/lavd.bpf.h
+index 1a2b7477d..dabe72fe7 100644
+--- a/scheds/rust/scx_lavd/src/bpf/lavd.bpf.h
++++ b/scheds/rust/scx_lavd/src/bpf/lavd.bpf.h
+@@ -258,6 +258,8 @@ struct task_ctx {
+ 	u32	queued_load_snapshot_cpu; /* task_load_metric() value snapshotted at enqueue time for the per-CPU counter */
+ 	u64	queued_svc_snapshot;	/* avg_runtime_invr snapshotted at enqueue time for the per-cpdom counter */
+ 	u64	queued_svc_snapshot_cpu; /* avg_runtime_invr snapshotted at enqueue time for the per-CPU counter */
++	s16	demand_cpu_id;		/* CPU whose demand_sum counts this task (--freq-sum-demand); -1 = none */
++	u32	demand_snapshot;	/* util_est added to that CPU's demand_sum */
+ 	u32	iowait_perf;		/* --freq-iowait-restore: target its CPU had sent when it blocked on I/O; 0 = none */
+ 	u64	iowait_clk;		/* when it blocked on I/O */
+ 	u64	iowait_until;		/* restore iowait_perf at most until then; 0 = not woken yet */
+@@ -487,6 +489,7 @@ struct cpu_ctx {
+ 	volatile u32	cpuperf_target;	/* performance target computed at the last sys_stat
+ 					   interval */
+ 	volatile u32	cpuperf_floor;	/* demand of the task running here, or 0 */
++	volatile s32	demand_sum;	/* util_est sum of the runnable tasks counted here (--freq-sum-demand) */
+ 	volatile u32	cpuperf_cur;	/* target last sent to the kernel, or
+ 					   LAVD_CPUPERF_UNSET to force the next commit */
+ 	volatile u64	cpuperf_commit_clk; /* when the target was last sent */
+@@ -681,6 +684,7 @@ extern volatile bool		no_core_compaction;
+ extern volatile bool		ovrflw_counted_active;
+ extern volatile bool		no_freq_scaling;
+ extern volatile bool		freq_wall_util;
++extern volatile bool		freq_sum_demand;
+ extern volatile bool		freq_iowait_restore;
+ 
+ bool test_cpu_flag(struct cpu_ctx *cpuc, u64 flag);
+diff --git a/scheds/rust/scx_lavd/src/bpf/main.bpf.c b/scheds/rust/scx_lavd/src/bpf/main.bpf.c
+index a5b22468b..a89a14bed 100644
+--- a/scheds/rust/scx_lavd/src/bpf/main.bpf.c
++++ b/scheds/rust/scx_lavd/src/bpf/main.bpf.c
+@@ -826,6 +826,44 @@ static __always_inline bool task_in_iowait(const struct task_struct *task)
+ 	return BPF_CORE_READ_BITFIELD(task, in_iowait);
+ }
+ 
++/* --freq-sum-demand: remove @taskc's demand from the CPU it is counted on. */
++static __always_inline void detach_demand(task_ctx *taskc)
++{
++	s16 cpu = READ_ONCE(taskc->demand_cpu_id);
++	struct cpu_ctx *cpuc;
++
++	if (cpu < 0)
++		return;
++	cpuc = get_cpu_ctx_id(cpu);
++	if (cpuc)
++		__sync_fetch_and_sub(&cpuc->demand_sum, taskc->demand_snapshot);
++	WRITE_ONCE(taskc->demand_cpu_id, -1);
++}
++
++/*
++ * --freq-sum-demand: count @taskc's demand (util_est) on @cpu, moving it if
++ * it was counted elsewhere. A runnable task stays counted on the CPU it was
++ * enqueued on or last ran on until it sleeps, so a CPU shared by several
++ * tasks gets their combined demand as its frequency floor.
++ */
++static __always_inline void attach_demand(task_ctx *taskc, s32 cpu)
++{
++	struct cpu_ctx *cpuc;
++	u32 d;
++
++	if (!freq_sum_demand || cpu < 0 || cpu >= LAVD_CPU_ID_MAX ||
++	    READ_ONCE(taskc->demand_cpu_id) == cpu)
++		return;
++	detach_demand(taskc);
++	cpuc = get_cpu_ctx_id(cpu);
++	if (!cpuc)
++		return;
++	d = min(READ_ONCE(taskc->util_est), LAVD_SCALE);
++	__sync_fetch_and_add(&cpuc->demand_sum, d);
++	taskc->demand_snapshot = d;
++	WRITE_ONCE(taskc->demand_cpu_id, (s16)cpu);
++}
++
+ static __always_inline void unaccount_queued_load_pcpu(task_ctx *taskc)
+ {
+ 	struct cpu_ctx *cpuc;
+@@ -1690,6 +1728,9 @@ void BPF_STRUCT_OPS(lavd_runnable, struct task_struct *p, u64 enq_flags)
+ 	WRITE_ONCE(p_taskc->acc_runtime_wall, 0);
+ 	WRITE_ONCE(p_taskc->acc_runtime_invr, 0);
+ 
++	/* Count @p's demand on the CPU it is enqueued on. */
++	attach_demand(p_taskc, scx_bpf_task_cpu(p));
++
+ 	/*
+ 	 * When a task @p is wakened up, the wake frequency of its waker task
+ 	 * is updated. The @current task is a waker and @p is a waiter, which
+@@ -1882,6 +1923,7 @@ void BPF_STRUCT_OPS(lavd_running, struct task_struct *p)
+ 	 * duty cycle is higher, use it instead, since the CPU's utilization
+ 	 * takes time to catch up with @p's demand.
+ 	 */
++	attach_demand(taskc, cpuc->cpu_id);	/* @p may have migrated while runnable */
+ 	update_cpuperf_target(cpuc, cpuperf_demand_at_running(taskc, cpuc, now), now);
+ 
+ 	/*
+@@ -2017,6 +2059,9 @@ void BPF_STRUCT_OPS(lavd_quiescent, struct task_struct *p, u64 deq_flags)
+ 	 * other than going to sleep, it is an implementation-level side
+ 	 * effect. Hence, we don't care this spurious dequeue.
+ 	 */
++	/* @p is no longer runnable: its demand stops holding up the CPU. */
++	detach_demand(taskc);
++
+ 	if (!(deq_flags & SCX_DEQ_SLEEP))
+ 		return;
+ 
+@@ -2468,6 +2513,7 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(lavd_init_task, struct task_struct *p,
+ 	taskc->pinned_cpu_id = -ENOENT;
+ 	WRITE_ONCE(taskc->queued_in_cpdom_id, LAVD_CPDOM_MAX_NR);
+ 	WRITE_ONCE(taskc->queued_on_cpu_id, -1);
++	WRITE_ONCE(taskc->demand_cpu_id, -1);
+ 	taskc->pid = p->pid;
+ 	taskc->cgrp_id = args->cgroup->kn->id;
+ 
+@@ -2517,6 +2563,9 @@ s32 BPF_STRUCT_OPS(lavd_exit_task, struct task_struct *p,
+ 	 * taskc. Concurrent drains or cgroup moves that already hold the task
+ 	 * must finish before the arena storage can be reclaimed.
+ 	 */
++	if (taskc)
++		detach_demand(taskc);
++
+ 	if (enable_cpu_bw && taskc)
+ 		scx_cgroup_bw_cancel((u64)taskc, SCX_CGROUP_BW_CANCEL_DROP);
+ 
+diff --git a/scheds/rust/scx_lavd/src/bpf/power.bpf.c b/scheds/rust/scx_lavd/src/bpf/power.bpf.c
+index acad5b7ae..26ebd85e8 100644
+--- a/scheds/rust/scx_lavd/src/bpf/power.bpf.c
++++ b/scheds/rust/scx_lavd/src/bpf/power.bpf.c
+@@ -1192,8 +1192,22 @@ static __always_inline u64 get_cpufreq_rate_limit_ns(struct cpu_ctx *cpuc)
+  */
+ static __always_inline u32 effective_cpuperf_target(struct cpu_ctx *cpuc)
+ {
+-	return max(READ_ONCE(cpuc->cpuperf_target),
+-		   READ_ONCE(cpuc->cpuperf_floor));
++	u32 t = max(READ_ONCE(cpuc->cpuperf_target),
++		    READ_ONCE(cpuc->cpuperf_floor));
++
++	/*
++	 * --freq-sum-demand: the combined demand of the runnable tasks counted
++	 * on this CPU, not only the running one's.
++	 */
++	if (freq_sum_demand) {
++		s32 sum = READ_ONCE(cpuc->demand_sum);
++
++		if (sum > 0)
++			t = max(t, min(round_up((u32)sum,
++						LAVD_SCALE >> LAVD_CPUPERF_UP_SHIFT),
++				       (u32)LAVD_SCALE));
++	}
++	return t;
+ }
+ 
+ /*
+diff --git a/scheds/rust/scx_lavd/src/bpf/util.bpf.c b/scheds/rust/scx_lavd/src/bpf/util.bpf.c
+index 4eaadd4c0..224eeeff1 100644
+--- a/scheds/rust/scx_lavd/src/bpf/util.bpf.c
++++ b/scheds/rust/scx_lavd/src/bpf/util.bpf.c
+@@ -45,6 +45,7 @@ volatile bool		wake_lat_fix;		/* --wake-lat-fix */
+ volatile bool		preempt_ipi;		/* --preempt-ipi */
+ volatile bool		freq_wall_util;		/* --freq-wall-util */
+ volatile bool		freq_iowait_restore;	/* --freq-iowait-restore */
++volatile bool		freq_sum_demand;	/* --freq-sum-demand */
+ 
+ const volatile bool	no_wake_sync;
+ const volatile bool	no_slice_boost;
+diff --git a/scheds/rust/scx_lavd/src/bpf/util.bpf.h b/scheds/rust/scx_lavd/src/bpf/util.bpf.h
+index 3ebda32d3..f1262db51 100644
+--- a/scheds/rust/scx_lavd/src/bpf/util.bpf.h
++++ b/scheds/rust/scx_lavd/src/bpf/util.bpf.h
+@@ -19,6 +19,7 @@ extern volatile bool		wake_lat_fix;
+ extern volatile bool		preempt_ipi;
+ extern volatile bool		freq_wall_util;
+ extern volatile bool		freq_iowait_restore;
++extern volatile bool		freq_sum_demand;
+ 
+ extern const volatile bool	no_wake_sync;
+ extern const volatile bool	no_slice_boost;
+diff --git a/scheds/rust/scx_lavd/src/main.rs b/scheds/rust/scx_lavd/src/main.rs
+index 7eae02598..bf4e0f286 100644
+--- a/scheds/rust/scx_lavd/src/main.rs
++++ b/scheds/rust/scx_lavd/src/main.rs
+@@ -307,6 +307,11 @@ struct Opts {
+     #[clap(long = "freq-wall-util", action = clap::ArgAction::SetTrue)]
+     freq_wall_util: bool,
+ 
++    /// Use the combined demand (util_est) of the runnable tasks on a CPU as its frequency
++    /// floor, instead of only the demand of the task that starts running.
++    #[clap(long = "freq-sum-demand", action = clap::ArgAction::SetTrue)]
++    freq_sum_demand: bool,
++
+     /// When a task wakes from an I/O wait (shorter than 500 ms), use the frequency target its
+     /// CPU had sent when it blocked as its floor until the CPU's own target catches up (at most
+     /// 512 ms), so the clock does not stay low after the wait.
+@@ -808,6 +813,7 @@ impl<'a> Scheduler<'a> {
+         bss_data.no_core_compaction = opts.no_core_compaction;
+         bss_data.no_freq_scaling = opts.no_freq_scaling;
+         bss_data.freq_wall_util = opts.freq_wall_util;
++        bss_data.freq_sum_demand = opts.freq_sum_demand;
+         bss_data.freq_iowait_restore = opts.freq_iowait_restore;
+         bss_data.wake_lat_fix = opts.wake_lat_fix;
+         bss_data.greedy_fix = opts.greedy_fix;

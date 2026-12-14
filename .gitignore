@@ -1,0 +1,7 @@
+# Measurement output and the scx checkout built from scx_lavd/patches
+traces/
+scx/
+# Build outputs
+tools/greedy/greedy_wl
+tools/framemark/libframemark.so
+__pycache__/

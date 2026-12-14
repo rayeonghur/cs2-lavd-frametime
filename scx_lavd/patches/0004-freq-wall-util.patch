@@ -1,0 +1,86 @@
+scx_lavd: add --freq-wall-util (frequency experiment)
+
+Set the CPU frequency target from the wall-clock utilization instead of
+the frequency-invariant one, so the clock recovers at the next interval
+after a short idle period.
+
+diff --git a/scheds/rust/scx_lavd/src/bpf/lavd.bpf.h b/scheds/rust/scx_lavd/src/bpf/lavd.bpf.h
+index 6d4496008..e42d50b10 100644
+--- a/scheds/rust/scx_lavd/src/bpf/lavd.bpf.h
++++ b/scheds/rust/scx_lavd/src/bpf/lavd.bpf.h
+@@ -677,6 +677,7 @@ extern volatile bool		no_preemption;
+ extern volatile bool		no_core_compaction;
+ extern volatile bool		ovrflw_counted_active;
+ extern volatile bool		no_freq_scaling;
++extern volatile bool		freq_wall_util;
+ 
+ bool test_cpu_flag(struct cpu_ctx *cpuc, u64 flag);
+ void set_cpu_flag(struct cpu_ctx *cpuc, u64 flag);
+diff --git a/scheds/rust/scx_lavd/src/bpf/power.bpf.c b/scheds/rust/scx_lavd/src/bpf/power.bpf.c
+index 8e50a5e62..acad5b7ae 100644
+--- a/scheds/rust/scx_lavd/src/bpf/power.bpf.c
++++ b/scheds/rust/scx_lavd/src/bpf/power.bpf.c
+@@ -935,6 +935,14 @@ int calc_cpuperf_target(struct cpu_ctx *cpuc)
+ 						  cpuc->cur_steal_util_wall));
+ 		if (max_util_wall >= LAVD_CPU_UTIL_MAX_FOR_CPUPERF) {
+ 			cpuperf_target = cap;
++		} else if (freq_wall_util) {
++			/*
++			 * The invariant utilization shrinks with the clock, so
++			 * after a short idle period the target stays low even
++			 * when the CPU is busy again. The wall-clock utilization
++			 * does not, so the clock recovers at the next interval.
++			 */
++			cpuperf_target = min((max_util_wall * cap) >> LAVD_SHIFT, cap);
+ 		} else {
+ 			max_util_invr = max(scx_only_util(cpuc->avg_util_invr,
+ 							  cpuc->avg_steal_util_invr),
+diff --git a/scheds/rust/scx_lavd/src/bpf/util.bpf.c b/scheds/rust/scx_lavd/src/bpf/util.bpf.c
+index 41b28c90c..212858164 100644
+--- a/scheds/rust/scx_lavd/src/bpf/util.bpf.c
++++ b/scheds/rust/scx_lavd/src/bpf/util.bpf.c
+@@ -43,6 +43,7 @@ volatile bool		no_freq_scaling;
+ volatile bool		greedy_fix;		/* --greedy-fix */
+ volatile bool		wake_lat_fix;		/* --wake-lat-fix */
+ volatile bool		preempt_ipi;		/* --preempt-ipi */
++volatile bool		freq_wall_util;		/* --freq-wall-util */
+ 
+ const volatile bool	no_wake_sync;
+ const volatile bool	no_slice_boost;
+diff --git a/scheds/rust/scx_lavd/src/bpf/util.bpf.h b/scheds/rust/scx_lavd/src/bpf/util.bpf.h
+index c1d011a4e..0ac4060ec 100644
+--- a/scheds/rust/scx_lavd/src/bpf/util.bpf.h
++++ b/scheds/rust/scx_lavd/src/bpf/util.bpf.h
+@@ -17,6 +17,7 @@ extern volatile bool		no_freq_scaling;
+ extern volatile bool		greedy_fix;
+ extern volatile bool		wake_lat_fix;
+ extern volatile bool		preempt_ipi;
++extern volatile bool		freq_wall_util;
+ 
+ extern const volatile bool	no_wake_sync;
+ extern const volatile bool	no_slice_boost;
+diff --git a/scheds/rust/scx_lavd/src/main.rs b/scheds/rust/scx_lavd/src/main.rs
+index db5e3905c..db1d364c7 100644
+--- a/scheds/rust/scx_lavd/src/main.rs
++++ b/scheds/rust/scx_lavd/src/main.rs
+@@ -301,6 +301,12 @@ struct Opts {
+     #[clap(long = "no-freq-scaling", action = clap::ArgAction::SetTrue)]
+     no_freq_scaling: bool,
+ 
++    /// Set the CPU frequency target from the wall-clock utilization instead
++    /// of the frequency-invariant utilization, so a CPU that is busy again
++    /// after a short idle period gets its clock back at the next interval.
++    #[clap(long = "freq-wall-util", action = clap::ArgAction::SetTrue)]
++    freq_wall_util: bool,
++
+     /// Give a wake-up dispatched directly to an idle CPU the same wake-up boost of latency
+     /// criticality as a wake-up that goes through the queue.
+     #[clap(long = "wake-lat-fix", action = clap::ArgAction::SetTrue)]
+@@ -795,6 +801,7 @@ impl<'a> Scheduler<'a> {
+         bss_data.no_preemption = opts.no_preemption;
+         bss_data.no_core_compaction = opts.no_core_compaction;
+         bss_data.no_freq_scaling = opts.no_freq_scaling;
++        bss_data.freq_wall_util = opts.freq_wall_util;
+         bss_data.wake_lat_fix = opts.wake_lat_fix;
+         bss_data.greedy_fix = opts.greedy_fix;
+         bss_data.preempt_ipi = opts.preempt_ipi;

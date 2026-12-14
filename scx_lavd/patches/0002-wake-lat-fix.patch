@@ -1,0 +1,75 @@
+scx_lavd: add --wake-lat-fix
+
+LAVD_FLAG_IS_WAKEUP is set in ops.enqueue(), but a wake-up that
+ops.select_cpu() dispatches straight to an idle CPU computes its deadline
+and latency criticality before ops.enqueue() runs, so it misses the
+wake-up boost. With --wake-lat-fix the flag is also set in
+ops.select_cpu() when the wake-up has SCX_WAKE_TTWU.
+
+diff --git a/scheds/rust/scx_lavd/src/bpf/main.bpf.c b/scheds/rust/scx_lavd/src/bpf/main.bpf.c
+index 9eb5be16c..9e0a855dc 100644
+--- a/scheds/rust/scx_lavd/src/bpf/main.bpf.c
++++ b/scheds/rust/scx_lavd/src/bpf/main.bpf.c
+@@ -878,6 +878,14 @@ s32 BPF_STRUCT_OPS(lavd_select_cpu, struct task_struct *p, s32 prev_cpu,
+ 	else
+ 		reset_task_flag(ictx.taskc, LAVD_FLAG_IS_SYNC_WAKEUP);
+ 
++	/*
++	 * --wake-lat-fix: a wake-up dispatched straight to an idle CPU below
++	 * computes its deadline before ops.enqueue() could set this flag, so
++	 * it would miss the wake-up boost that a queued wake-up gets.
++	 */
++	if (wake_lat_fix && (wake_flags & SCX_WAKE_TTWU))
++		set_task_flag(ictx.taskc, LAVD_FLAG_IS_WAKEUP);
++
+ 	/*
+ 	 * Check whether the task is woken by an interrupt handler (either the
+ 	 * top or bottom half) to boost its latency-criticality later.
+diff --git a/scheds/rust/scx_lavd/src/bpf/util.bpf.c b/scheds/rust/scx_lavd/src/bpf/util.bpf.c
+index 1ccd5a411..73b5906c0 100644
+--- a/scheds/rust/scx_lavd/src/bpf/util.bpf.c
++++ b/scheds/rust/scx_lavd/src/bpf/util.bpf.c
+@@ -41,6 +41,7 @@ volatile bool		no_core_compaction;
+ volatile bool		ovrflw_counted_active; /* overflow CPUs also counted as active */
+ volatile bool		no_freq_scaling;
+ volatile bool		greedy_fix;		/* --greedy-fix */
++volatile bool		wake_lat_fix;		/* --wake-lat-fix */
+ 
+ const volatile bool	no_wake_sync;
+ const volatile bool	no_slice_boost;
+diff --git a/scheds/rust/scx_lavd/src/bpf/util.bpf.h b/scheds/rust/scx_lavd/src/bpf/util.bpf.h
+index cfe2772a5..df1d1220d 100644
+--- a/scheds/rust/scx_lavd/src/bpf/util.bpf.h
++++ b/scheds/rust/scx_lavd/src/bpf/util.bpf.h
+@@ -15,6 +15,7 @@ extern volatile bool		no_preemption;
+ extern volatile bool		no_core_compaction;
+ extern volatile bool		no_freq_scaling;
+ extern volatile bool		greedy_fix;
++extern volatile bool		wake_lat_fix;
+ 
+ extern const volatile bool	no_wake_sync;
+ extern const volatile bool	no_slice_boost;
+diff --git a/scheds/rust/scx_lavd/src/main.rs b/scheds/rust/scx_lavd/src/main.rs
+index a083e836e..705dbcf82 100644
+--- a/scheds/rust/scx_lavd/src/main.rs
++++ b/scheds/rust/scx_lavd/src/main.rs
+@@ -301,6 +301,11 @@ struct Opts {
+     #[clap(long = "no-freq-scaling", action = clap::ArgAction::SetTrue)]
+     no_freq_scaling: bool,
+ 
++    /// Give a wake-up dispatched directly to an idle CPU the same wake-up boost of latency
++    /// criticality as a wake-up that goes through the queue.
++    #[clap(long = "wake-lat-fix", action = clap::ArgAction::SetTrue)]
++    wake_lat_fix: bool,
++
+     /// Compare a task's cumulative service time with the average cumulative service time
+     /// (not the average run time per schedule, which marks nearly every task greedy and
+     /// disables wake-up preemption), and start new tasks at that average.
+@@ -785,6 +790,7 @@ impl<'a> Scheduler<'a> {
+         bss_data.no_preemption = opts.no_preemption;
+         bss_data.no_core_compaction = opts.no_core_compaction;
+         bss_data.no_freq_scaling = opts.no_freq_scaling;
++        bss_data.wake_lat_fix = opts.wake_lat_fix;
+         bss_data.greedy_fix = opts.greedy_fix;
+         bss_data.is_powersave_mode = opts.powersave;
+         let rodata = skel.maps.rodata_data.as_mut().unwrap();

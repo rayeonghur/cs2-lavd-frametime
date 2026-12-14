@@ -1,0 +1,75 @@
+scx_lavd: add --preempt-ipi
+
+On a wake-up preemption, kick the victim CPU with SCX_KICK_PREEMPT instead
+of waiting for its next tick to see the shortened slice.
+
+diff --git a/scheds/rust/scx_lavd/src/bpf/preempt.bpf.c b/scheds/rust/scx_lavd/src/bpf/preempt.bpf.c
+index dd0579537..0674711cf 100644
+--- a/scheds/rust/scx_lavd/src/bpf/preempt.bpf.c
++++ b/scheds/rust/scx_lavd/src/bpf/preempt.bpf.c
+@@ -247,8 +247,16 @@ static void ask_cpu_yield_after(struct cpu_ctx *victim_cpuc, u64 new_slice)
+ 		if (new_slice == 1) {
+ 			bool ret = __sync_bool_compare_and_swap(
+ 				&victim_cpuc->est_stopping_clk, old, 0);
+-			if (ret)
++			if (ret) {
+ 				scx_bpf_task_set_slice(victim_p, new_slice);
++				/*
++				 * --preempt-ipi: without the IPI the victim
++				 * runs on until its next tick (up to 1/HZ).
++				 */
++				if (preempt_ipi)
++					scx_bpf_kick_cpu(victim_cpuc->cpu_id,
++							 SCX_KICK_PREEMPT);
++			}
+ 		} else {
+ 			if (victim_p->scx.slice > new_slice)
+ 				scx_bpf_task_set_slice(victim_p, new_slice);
+diff --git a/scheds/rust/scx_lavd/src/bpf/util.bpf.c b/scheds/rust/scx_lavd/src/bpf/util.bpf.c
+index 73b5906c0..41b28c90c 100644
+--- a/scheds/rust/scx_lavd/src/bpf/util.bpf.c
++++ b/scheds/rust/scx_lavd/src/bpf/util.bpf.c
+@@ -42,6 +42,7 @@ volatile bool		ovrflw_counted_active; /* overflow CPUs also counted as active */
+ volatile bool		no_freq_scaling;
+ volatile bool		greedy_fix;		/* --greedy-fix */
+ volatile bool		wake_lat_fix;		/* --wake-lat-fix */
++volatile bool		preempt_ipi;		/* --preempt-ipi */
+ 
+ const volatile bool	no_wake_sync;
+ const volatile bool	no_slice_boost;
+diff --git a/scheds/rust/scx_lavd/src/bpf/util.bpf.h b/scheds/rust/scx_lavd/src/bpf/util.bpf.h
+index df1d1220d..c1d011a4e 100644
+--- a/scheds/rust/scx_lavd/src/bpf/util.bpf.h
++++ b/scheds/rust/scx_lavd/src/bpf/util.bpf.h
+@@ -16,6 +16,7 @@ extern volatile bool		no_core_compaction;
+ extern volatile bool		no_freq_scaling;
+ extern volatile bool		greedy_fix;
+ extern volatile bool		wake_lat_fix;
++extern volatile bool		preempt_ipi;
+ 
+ extern const volatile bool	no_wake_sync;
+ extern const volatile bool	no_slice_boost;
+diff --git a/scheds/rust/scx_lavd/src/main.rs b/scheds/rust/scx_lavd/src/main.rs
+index 705dbcf82..db5e3905c 100644
+--- a/scheds/rust/scx_lavd/src/main.rs
++++ b/scheds/rust/scx_lavd/src/main.rs
+@@ -312,6 +312,11 @@ struct Opts {
+     #[clap(long = "greedy-fix", action = clap::ArgAction::SetTrue)]
+     greedy_fix: bool,
+ 
++    /// On a wake-up preemption, kick the victim CPU with an IPI instead of waiting for its
++    /// next tick.
++    #[clap(long = "preempt-ipi", action = clap::ArgAction::SetTrue)]
++    preempt_ipi: bool,
++
+     /// Enable stats monitoring with the specified interval.
+     #[clap(long)]
+     stats: Option<f64>,
+@@ -792,6 +797,7 @@ impl<'a> Scheduler<'a> {
+         bss_data.no_freq_scaling = opts.no_freq_scaling;
+         bss_data.wake_lat_fix = opts.wake_lat_fix;
+         bss_data.greedy_fix = opts.greedy_fix;
++        bss_data.preempt_ipi = opts.preempt_ipi;
+         bss_data.is_powersave_mode = opts.powersave;
+         let rodata = skel.maps.rodata_data.as_mut().unwrap();
+         rodata.nr_llcs = order.nr_llcs as u64;

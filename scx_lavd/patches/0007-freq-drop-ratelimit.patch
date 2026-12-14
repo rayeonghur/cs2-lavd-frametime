@@ -1,0 +1,92 @@
+scx_lavd: add --freq-drop-ratelimit (frequency experiment)
+
+schedutil drops a request sent within its rate limit, but cpuperf_cur
+records it as sent, so an idle CPU's earlier, higher request stays in
+place. Send a lower target for an idle CPU only after the rate limit has
+passed since the last send.
+
+diff --git a/scheds/rust/scx_lavd/src/bpf/power.bpf.c b/scheds/rust/scx_lavd/src/bpf/power.bpf.c
+index 26ebd85e8..45b089e8f 100644
+--- a/scheds/rust/scx_lavd/src/bpf/power.bpf.c
++++ b/scheds/rust/scx_lavd/src/bpf/power.bpf.c
+@@ -1185,6 +1185,14 @@ static __always_inline u64 get_cpufreq_rate_limit_ns(struct cpu_ctx *cpuc)
+ 	return READ_ONCE(cpufreq_rate_limit_ns[cpu]);
+ }
+ 
++/* At least one schedutil rate limit since the last send (0: no rate limit known). */
++static __always_inline bool rate_limit_passed(struct cpu_ctx *cpuc, u64 now)
++{
++	u64 rl = get_cpufreq_rate_limit_ns(cpuc);
++
++	return rl && time_delta(now, READ_ONCE(cpuc->cpuperf_commit_clk)) >= rl;
++}
++
+ /*
+  * The target to send: normally the CPU's target from its utilization history,
+  * but the running task's demand if that is higher, since the CPU's utilization
+@@ -1304,6 +1312,16 @@ int decay_idle_cpuperf_target(struct cpu_ctx *cpuc, u64 now)
+ 	}
+ 
+ 	if (cur == LAVD_CPUPERF_UNSET || effective_cpuperf_target(cpuc) < cur) {
++		/*
++		 * --freq-drop-ratelimit: a drop sent within the rate limit of
++		 * the last send is lost, and this idle CPU's higher request
++		 * would stay in place until it wakes. Wait for a later timer
++		 * run instead.
++		 */
++		if (cur != LAVD_CPUPERF_UNSET &&
++		    freq_drop_ratelimit &&
++		    !rate_limit_passed(cpuc, now))
++			return 0;
+ 		commit_cpuperf_target(cpuc, now);
+ 	}
+ 	return 0;
+diff --git a/scheds/rust/scx_lavd/src/bpf/util.bpf.c b/scheds/rust/scx_lavd/src/bpf/util.bpf.c
+index 224eeeff1..d6e4e0b89 100644
+--- a/scheds/rust/scx_lavd/src/bpf/util.bpf.c
++++ b/scheds/rust/scx_lavd/src/bpf/util.bpf.c
+@@ -46,6 +46,7 @@ volatile bool		preempt_ipi;		/* --preempt-ipi */
+ volatile bool		freq_wall_util;		/* --freq-wall-util */
+ volatile bool		freq_iowait_restore;	/* --freq-iowait-restore */
+ volatile bool		freq_sum_demand;	/* --freq-sum-demand */
++volatile bool		freq_drop_ratelimit;	/* --freq-drop-ratelimit */
+ 
+ const volatile bool	no_wake_sync;
+ const volatile bool	no_slice_boost;
+diff --git a/scheds/rust/scx_lavd/src/bpf/util.bpf.h b/scheds/rust/scx_lavd/src/bpf/util.bpf.h
+index f1262db51..05df1a391 100644
+--- a/scheds/rust/scx_lavd/src/bpf/util.bpf.h
++++ b/scheds/rust/scx_lavd/src/bpf/util.bpf.h
+@@ -20,6 +20,7 @@ extern volatile bool		preempt_ipi;
+ extern volatile bool		freq_wall_util;
+ extern volatile bool		freq_iowait_restore;
+ extern volatile bool		freq_sum_demand;
++extern volatile bool		freq_drop_ratelimit;
+ 
+ extern const volatile bool	no_wake_sync;
+ extern const volatile bool	no_slice_boost;
+diff --git a/scheds/rust/scx_lavd/src/main.rs b/scheds/rust/scx_lavd/src/main.rs
+index bf4e0f286..4e3f73326 100644
+--- a/scheds/rust/scx_lavd/src/main.rs
++++ b/scheds/rust/scx_lavd/src/main.rs
+@@ -318,6 +318,12 @@ struct Opts {
+     #[clap(long = "freq-iowait-restore", action = clap::ArgAction::SetTrue)]
+     freq_iowait_restore: bool,
+ 
++    /// Send a lower frequency target for an idle CPU only after the schedutil rate limit has
++    /// passed since the last send; inside it the kernel drops the request and the CPU's last,
++    /// higher request stays until it wakes up.
++    #[clap(long = "freq-drop-ratelimit", action = clap::ArgAction::SetTrue)]
++    freq_drop_ratelimit: bool,
++
+     /// Give a wake-up dispatched directly to an idle CPU the same wake-up boost of latency
+     /// criticality as a wake-up that goes through the queue.
+     #[clap(long = "wake-lat-fix", action = clap::ArgAction::SetTrue)]
+@@ -818,6 +824,7 @@ impl<'a> Scheduler<'a> {
+         bss_data.wake_lat_fix = opts.wake_lat_fix;
+         bss_data.greedy_fix = opts.greedy_fix;
+         bss_data.preempt_ipi = opts.preempt_ipi;
++        bss_data.freq_drop_ratelimit = opts.freq_drop_ratelimit;
+         bss_data.is_powersave_mode = opts.powersave;
+         let rodata = skel.maps.rodata_data.as_mut().unwrap();
+         rodata.nr_llcs = order.nr_llcs as u64;
